@@ -639,11 +639,53 @@ def find_media(e):
 
 
 # ====== حافظه ======
+def _merge_state(a, b):
+    merged = dict(a)
+    for k, v in b.items():
+        if k not in merged:
+            merged[k] = v
+        elif isinstance(merged[k], list) and isinstance(v, list):
+            seen_keys, out = set(), []
+            for x in merged[k] + v:
+                key = json.dumps(x, ensure_ascii=False, sort_keys=True)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    out.append(x)
+            merged[k] = out
+        elif isinstance(merged[k], dict) and isinstance(v, dict):
+            d = dict(merged[k])
+            d.update(v)
+            merged[k] = d
+        elif isinstance(merged[k], (int, float)) and isinstance(v, (int, float)):
+            merged[k] = max(merged[k], v)
+    return merged
+
+
 def load_state():
     state = {"seen": [], "seeded": [], "titles": []}
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, encoding="utf-8") as f:
-            data = json.load(f)
+            text = f.read()
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            # تعارض گیت (<<<<<<< / ======= / >>>>>>>) نباید ربات را بخواباند:
+            # هر دو طرف را می‌خوانیم و اجتماعشان را برمی‌گردانیم.
+            parts = []
+            for chunk in text.replace("<<<<<<< Updated upstream", "").split("======="):
+                chunk = chunk.replace(">>>>>>> Stashed changes", "").strip()
+                if chunk:
+                    try:
+                        parts.append(json.loads(chunk))
+                    except json.JSONDecodeError:
+                        pass
+            data = {}
+            for part in parts:
+                if isinstance(part, dict):
+                    data = _merge_state(data, part)
+            if not data:
+                raise
+            print("posted.json conflict recovered:", len(parts), "sides merged")
         if isinstance(data, list):  # فرمت قدیمی
             state["seen"] = data
         else:
@@ -3781,6 +3823,16 @@ def commit_state():
         _pull = git("pull", "--rebase", "--autostash")
         if _pull.returncode != 0:
             print("git pull --rebase failed (ignored):", (_pull.stderr or "")[:200])
+            git("rebase", "--abort")
+        # فایل تعارض‌دار هرگز کامیت نشود: اول اجتماع هر دو طرف ذخیره شود.
+        try:
+            with open(STATE_FILE, encoding="utf-8") as _f:
+                if "<<<<<<<" in _f.read():
+                    save_state(load_state())
+                    print("posted.json conflict markers removed before commit")
+        except Exception as _e:
+            print("posted.json conflict check failed:", _e)
+            return
         _r = git("add", STATE_FILE)
         if _r.returncode != 0:
             print("git add failed:", (_r.stderr or "")[:200])
